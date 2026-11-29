@@ -35,10 +35,8 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
-      # R8 code shrinking is already on for release builds. The biggest
-      # saving comes from one APK per CPU architecture instead of a fat APK.
-      - name: Build APKs (split per ABI)
-        run: flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/symbols --tree-shake-icons
+      - name: Build APK (arm64-v8a only)
+        run: flutter build apk --release --target-platform android-arm64 --split-per-abi --obfuscate --split-debug-info=build/symbols --tree-shake-icons
 
       - name: Show sizes
         run: ls -lh build/app/outputs/flutter-apk/*.apk
@@ -46,13 +44,12 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: acuyet-apk
-          path: build/app/outputs/flutter-apk/*-release.apk
+          name: acuyet-arm64-apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Acuyet build ${{ github.run_number }}
-          body: "Pilih app-arm64-v8a-release.apk untuk hampir semua HP Android modern."
-          files: build/app/outputs/flutter-apk/*-release.apk
+          files: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
