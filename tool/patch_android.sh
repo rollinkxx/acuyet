@@ -3,6 +3,9 @@
 # biometrics, notifications, internet and a branded app name.
 set -eu
 
+# Default template test references MyApp, which does not exist here.
+rm -f test/widget_test.dart
+
 MANIFEST=android/app/src/main/AndroidManifest.xml
 
 if ! grep -q 'USE_BIOMETRIC' "$MANIFEST"; then
