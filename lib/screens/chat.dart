@@ -1,11 +1,72 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
-import 'package:socket_io_client/socket_io_client.dart' as io;
 import '../api.dart';
 import '../app_state.dart';
 import '../notifier.dart';
 import '../theme.dart';
+
+class _Item {
+  final String kind; // user | agent | action | obs
+  final String label;
+  final String text;
+  _Item(this.kind, this.label, this.text);
+}
+
+String _texts(dynamic c) {
+  if (c is String) return c;
+  if (c is List) {
+    return c
+        .map((e) => e is Map ? (e['text'] ?? '').toString() : e.toString())
+        .where((s) => s.isNotEmpty)
+        .join('\n');
+  }
+  return '';
+}
+
+_Item? _normalize(Map<String, dynamic> e) {
+  final kind = (e['kind'] ?? '').toString();
+  final source = (e['source'] ?? '').toString();
+  switch (kind) {
+    case 'MessageEvent':
+      final m = e['llm_message'];
+      final text = m is Map ? _texts(m['content']) : _texts(e['message']);
+      if (text.isEmpty) return null;
+      return _Item(source == 'user' ? 'user' : 'agent', '', text);
+    case 'ActionEvent':
+      final tool = (e['tool_name'] ?? 'action').toString();
+      final a = e['action'];
+      String body = '';
+      final thought = _texts(e['thought']);
+      if (a is Map) {
+        body = (a['command'] ?? a['message'] ?? a['path'] ?? jsonEncode(a))
+            .toString();
+      }
+      final full = [if (thought.isNotEmpty) thought, body].join('\n\n');
+      if (full.trim().isEmpty) return null;
+      return _Item('action', tool, full);
+    case 'ObservationEvent':
+      final tool = (e['tool_name'] ?? 'result').toString();
+      final o = e['observation'];
+      String body = '';
+      if (o is Map) {
+        body = _texts(o['content']);
+        if (body.isEmpty) {
+          body = (o['output'] ?? o['stdout'] ?? jsonEncode(o)).toString();
+        }
+      } else if (o != null) {
+        body = o.toString();
+      }
+      if (body.trim().isEmpty) return null;
+      return _Item('obs', tool, body);
+    case 'AgentErrorEvent':
+    case 'ErrorEvent':
+      return _Item('obs', 'error',
+          (e['error'] ?? e['detail'] ?? jsonEncode(e)).toString());
+  }
+  return null;
+}
 
 class ChatScreen extends StatefulWidget {
   final AppState state;
@@ -18,102 +79,117 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  final List<Map<String, dynamic>> _events = [];
-  final _seen = <dynamic>{};
+  List<_Item> _items = [];
   final _input = TextEditingController();
   final _scroll = ScrollController();
-  io.Socket? _socket;
-  String _agentState = 'loading';
-  bool _connected = false;
+  Timer? _timer;
+  String? _convId;
+  ConvInfo? _info;
+  String _exec = '';
+  String? _error;
+  bool _starting = true;
+  int _lastCount = 0;
 
-  bool get _working => _agentState == 'running';
+  bool get _working => _exec == 'running' || _starting;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _boot();
   }
 
-  Future<void> _load() async {
+  Future<void> _boot() async {
     try {
-      final ev = await widget.state.api.events(widget.id);
-      for (final e in ev) {
-        _add(e, notify: false);
+      String? id;
+      for (var i = 0; i < 60 && mounted; i++) {
+        id = await widget.state.api.resolveStartTask(widget.id);
+        if (id != null) break;
+        await Future.delayed(const Duration(seconds: 2));
       }
-    } catch (_) {}
-    _connect();
-  }
-
-  void _connect() {
-    final lastId = _events.isEmpty ? -1 : (_events.last['id'] ?? -1);
-    _socket = io.io(
-      Api.baseUrl,
-      io.OptionBuilder()
-          .setTransports(['websocket'])
-          .setPath('/socket.io')
-          .setQuery({
-            'conversation_id': widget.id,
-            'latest_event_id': lastId,
-            'providers_set': '',
-          })
-          .setExtraHeaders({'Authorization': 'Bearer ${widget.state.token}'})
-          .disableAutoConnect()
-          .build(),
-    );
-    _socket!
-      ..onConnect((_) => setState(() => _connected = true))
-      ..onDisconnect((_) => setState(() => _connected = false))
-      ..on('oh_event', (data) {
-        if (data is Map) _add(Map<String, dynamic>.from(data));
-      })
-      ..connect();
-  }
-
-  void _add(Map<String, dynamic> e, {bool notify = true}) {
-    final id = e['id'];
-    if (id != null && !_seen.add(id)) return;
-    if (!mounted) return;
-    setState(() {
-      _events.add(e);
-      final extras = e['extras'];
-      if (e['observation'] == 'agent_state_changed' && extras is Map) {
-        final prev = _agentState;
-        _agentState = (extras['agent_state'] ?? '').toString();
-        if (notify &&
-            prev == 'running' &&
-            (_agentState == 'awaiting_user_input' ||
-                _agentState == 'finished')) {
-          Notifier.instance.agentDone(widget.title);
+      if (id == null || !mounted) {
+        if (mounted) {
+          setState(() {
+            _error = 'Sandbox belum siap. Coba buka lagi sebentar lagi.';
+            _starting = false;
+          });
         }
+        return;
       }
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
-        _scroll.animateTo(_scroll.position.maxScrollExtent,
-            duration: const Duration(milliseconds: 250),
-            curve: Curves.easeOut);
+      _convId = id;
+      await _poll();
+      if (mounted) setState(() => _starting = false);
+      _timer = Timer.periodic(const Duration(seconds: 3), (_) => _poll());
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Gagal memuat: $e';
+          _starting = false;
+        });
       }
-    });
+    }
   }
 
-  void _send() {
+  Future<void> _poll() async {
+    final id = _convId;
+    if (id == null) return;
+    try {
+      final info = await widget.state.api.info(id);
+      final ev = await widget.state.api.events(id);
+      final items = ev.map(_normalize).whereType<_Item>().toList();
+      if (!mounted) return;
+      final prev = _exec;
+      final now = info?.executionStatus ?? prev;
+      setState(() {
+        _info = info ?? _info;
+        _exec = now;
+        _items = items;
+        _error = null;
+      });
+      if (prev == 'running' &&
+          (now == 'finished' ||
+              now == 'idle' ||
+              now == 'waiting_for_confirmation' ||
+              now == 'error' ||
+              now == 'stuck')) {
+        Notifier.instance.agentDone(widget.title);
+      }
+      if (items.length != _lastCount) {
+        _lastCount = items.length;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_scroll.hasClients) {
+            _scroll.animateTo(_scroll.position.maxScrollExtent,
+                duration: const Duration(milliseconds: 250),
+                curve: Curves.easeOut);
+          }
+        });
+      }
+    } catch (e) {
+      if (mounted && _items.isEmpty) setState(() => _error = 'Gagal memuat: $e');
+    }
+  }
+
+  Future<void> _send() async {
     final text = _input.text.trim();
-    if (text.isEmpty || _socket == null) return;
-    _socket!.emit('oh_user_action', {
-      'action': 'message',
-      'args': {
-        'content': text,
-        'image_urls': [],
-        'file_urls': [],
-        'timestamp': DateTime.now().toIso8601String(),
-      },
-    });
+    final id = _convId;
+    if (text.isEmpty || id == null) return;
+    final info = _info ?? await widget.state.api.info(id);
+    if (info == null) return;
     _input.clear();
+    try {
+      await widget.state.api.sendMessage(id, info, text);
+      setState(() => _exec = 'running');
+      _poll();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Gagal mengirim. Sandbox mungkin sedang tidur.')));
+      }
+    }
   }
 
   @override
   void dispose() {
-    _socket?.dispose();
+    _timer?.cancel();
     _input.dispose();
     _scroll.dispose();
     super.dispose();
@@ -121,25 +197,30 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final visible = _events.where(_isVisible).toList();
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 16),
-            child: Icon(Icons.circle,
-                size: 12, color: _connected ? Colors.green : Colors.orange),
+            child: Center(
+                child: Text(_exec,
+                    style: const TextStyle(fontSize: 12, color: Colors.grey))),
           )
         ],
       ),
       body: Column(children: [
+        if (_error != null)
+          Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(_error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error))),
         Expanded(
           child: ListView.builder(
             controller: _scroll,
             padding: const EdgeInsets.all(16),
-            itemCount: visible.length,
-            itemBuilder: (_, i) => _Bubble(event: visible[i]),
+            itemCount: _items.length,
+            itemBuilder: (_, i) => _Bubble(item: _items[i]),
           ),
         ),
         AnimatedSize(
@@ -170,39 +251,26 @@ class _ChatScreenState extends State<ChatScreen> {
       ]),
     );
   }
-
-  static bool _isVisible(Map<String, dynamic> e) {
-    if (e['observation'] == 'agent_state_changed') return false;
-    if (e['action'] == 'system' || e['action'] == 'change_agent_state') {
-      return false;
-    }
-    return (e['message'] ?? '').toString().isNotEmpty ||
-        (e['content'] ?? '').toString().isNotEmpty;
-  }
 }
 
 class _Bubble extends StatelessWidget {
-  final Map<String, dynamic> event;
-  const _Bubble({required this.event});
+  final _Item item;
+  const _Bubble({required this.item});
 
   @override
   Widget build(BuildContext context) {
-    final isUser = event['source'] == 'user';
-    final isMessage = event['action'] == 'message';
-    final text = (event['message'] ?? event['content'] ?? '').toString();
     final scheme = Theme.of(context).colorScheme;
 
-    if (!isMessage) {
-      final isObs = event['observation'] != null;
-      final label =
-          (event['action'] ?? event['observation'] ?? 'event').toString();
+    if (item.kind == 'action' || item.kind == 'obs') {
+      final isObs = item.kind == 'obs';
+      final t = item.text;
       return Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Theme(
           data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
           child: Container(
             decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest.withOpacity(.4),
+                color: scheme.surfaceContainerHighest.withValues(alpha: .4),
                 borderRadius: BorderRadius.circular(14)),
             child: ExpansionTile(
               dense: true,
@@ -210,13 +278,13 @@ class _Bubble extends StatelessWidget {
                   isObs ? Icons.terminal_rounded : Icons.bolt_rounded,
                   size: 18,
                   color: AppTheme.accent),
-              title: Text(label.toUpperCase(),
+              title: Text(item.label.toUpperCase(),
                   style: const TextStyle(fontSize: 12, letterSpacing: 1)),
               children: [
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: SelectableText(
-                      text.length > 4000 ? '${text.substring(0, 4000)}…' : text,
+                      t.length > 4000 ? '${t.substring(0, 4000)}…' : t,
                       style: const TextStyle(
                           fontFamily: 'monospace', fontSize: 12)),
                 ),
@@ -227,10 +295,7 @@ class _Bubble extends StatelessWidget {
       );
     }
 
-    final content = (event['args'] is Map
-            ? (event['args']['content'] ?? text)
-            : text)
-        .toString();
+    final isUser = item.kind == 'user';
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: const Duration(milliseconds: 280),
@@ -247,8 +312,8 @@ class _Bubble extends StatelessWidget {
               BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .86),
           decoration: BoxDecoration(
             color: isUser
-                ? AppTheme.accent.withOpacity(.22)
-                : scheme.surfaceContainerHighest.withOpacity(.6),
+                ? AppTheme.accent.withValues(alpha: .22)
+                : scheme.surfaceContainerHighest.withValues(alpha: .6),
             borderRadius: BorderRadius.only(
               topLeft: const Radius.circular(18),
               topRight: const Radius.circular(18),
@@ -256,7 +321,7 @@ class _Bubble extends StatelessWidget {
               bottomRight: Radius.circular(isUser ? 4 : 18),
             ),
           ),
-          child: MarkdownBody(data: content, selectable: true),
+          child: MarkdownBody(data: item.text, selectable: true),
         ),
       ),
     );
