@@ -44,7 +44,7 @@ class Api {
   final Dio _dio = Dio(BaseOptions(
     baseUrl: baseUrl,
     connectTimeout: const Duration(seconds: 20),
-    receiveTimeout: const Duration(seconds: 30),
+    receiveTimeout: const Duration(seconds: 45),
   ));
   final Dio _raw = Dio(BaseOptions(
     connectTimeout: const Duration(seconds: 20),
@@ -132,10 +132,10 @@ class Api {
     return ConvInfo.fromJson(Map<String, dynamic>.from(list.first));
   }
 
-  // 4. Events (newest 100, returned oldest-first)
+  // 4. Events (newest 30, returned oldest-first). Events can be very large.
   Future<List<Map<String, dynamic>>> events(String id) async {
     final r = await _dio.get('/api/v1/conversation/$id/events/search',
-        queryParameters: {'limit': 100, 'sort_order': 'TIMESTAMP_DESC'},
+        queryParameters: {'limit': 30, 'sort_order': 'TIMESTAMP_DESC'},
         options: _opts());
     final list = (r.data['items'] as List?) ?? [];
     final out = list
