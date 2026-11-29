@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Patches the generated android/ project (created by `flutter create`) for
 # biometrics, notifications, internet and a branded app name.
-set -euo pipefail
+set -eu
 
 MANIFEST=android/app/src/main/AndroidManifest.xml
 
@@ -11,21 +11,31 @@ fi
 sed -i 's#android:label="[^"]*"#android:label="Acuyet"#' "$MANIFEST"
 
 # local_auth requires FragmentActivity
-KT=$(find android/app/src/main -name MainActivity.kt | head -n1)
+KT=$(find android/app/src/main -name 'MainActivity.kt' | head -n1 || true)
 if [ -n "$KT" ]; then
   sed -i 's#FlutterActivity#FlutterFragmentActivity#g' "$KT"
 fi
 
 # Core library desugaring for flutter_local_notifications
-GRADLE=$(ls android/app/build.gradle android/app/build.gradle.kts 2>/dev/null | head -n1)
-if [[ "$GRADLE" == *.kts ]]; then
-  grep -q coreLibraryDesugaringEnabled "$GRADLE" || \
+if [ -f android/app/build.gradle.kts ]; then
+  GRADLE=android/app/build.gradle.kts
+  if ! grep -qi 'CoreLibraryDesugaringEnabled' "$GRADLE"; then
     sed -i 's#compileOptions {#compileOptions {\n        isCoreLibraryDesugaringEnabled = true#' "$GRADLE"
-  grep -q desugar_jdk_libs "$GRADLE" || \
+  fi
+  if ! grep -q 'desugar_jdk_libs' "$GRADLE"; then
     printf '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")\n}\n' >> "$GRADLE"
-else
-  grep -q coreLibraryDesugaringEnabled "$GRADLE" || \
+  fi
+elif [ -f android/app/build.gradle ]; then
+  GRADLE=android/app/build.gradle
+  if ! grep -qi 'CoreLibraryDesugaringEnabled' "$GRADLE"; then
     sed -i 's#compileOptions {#compileOptions {\n        coreLibraryDesugaringEnabled true#' "$GRADLE"
-  grep -q desugar_jdk_libs "$GRADLE" || \
+  fi
+  if ! grep -q 'desugar_jdk_libs' "$GRADLE"; then
     printf '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.4"\n}\n' >> "$GRADLE"
+  fi
+else
+  echo "No app gradle file found" >&2
+  exit 1
 fi
+
+echo "Android project patched."
